@@ -15,7 +15,7 @@ const AUTH_DIR = path.join(DATA, 'auth');
 const MARK = '\u200B'; // bot ke apne messages pehchanne ke liye (self-chat loop se bachata hai)
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const S = { status: 'starting', code: null };
+const S = { status: 'starting', code: null, qr: null, limited: false };
 let sock = null;
 let B = null; // baileys module
 
@@ -42,7 +42,8 @@ http.createServer((req, res) => {
   res.end(`<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10">
 <body style="font-family:sans-serif;padding:20px"><h2>WhatsApp Sales Bot</h2>
 <p>Status: <b>${missing ? 'PHONE_NUMBER / OWNER_NUMBER / GEMINI_API_KEY set nahi hain' : S.status}</b></p>
-${S.code ? `<p>Pairing code:</p><h1 style="letter-spacing:4px">${S.code}</h1><p>WhatsApp &rarr; Linked devices &rarr; Link with phone number instead &rarr; ye code daalo</p>` : ''}</body>`);
+${S.code ? `<p>Pairing code:</p><h1 style="letter-spacing:4px">${S.code}</h1><p>WhatsApp &rarr; Linked devices &rarr; Link with phone number instead &rarr; ye code daalo</p>` : ''}
+${S.qr && S.status !== 'connected' ? `<hr><p>Ya kisi dusre phone/laptop se ye QR scan karo (WhatsApp &rarr; Linked devices &rarr; Link a device):</p><img src="${S.qr}" width="260">` : ''}</body>`);
 }).listen(PORT, () => console.log('Web page port', PORT));
 
 if (!PHONE || !OWNER || !KEY) {
@@ -394,21 +395,32 @@ async function connect() {
         if (s.authState.creds.registered) return;
         const code = await s.requestPairingCode(PHONE);
         S.code = String(code).match(/.{1,4}/g).join('-');
+        S.limited = false;
         console.log('=== PAIRING CODE:', S.code, '===');
-      } catch (e) { console.log('pairing err', e.message); }
+      } catch (e) {
+        console.log('pairing err', e.message);
+        S.limited = /rate|overlimit|429|too many/i.test(String(e.message));
+        if (S.limited) S.status = 'WhatsApp ne pairing code rok diya (rate limit). Bot khud 15 minute baad dobara try karega. Tab tak redeploy/restart mat karo.';
+      }
     }, 4000);
   }
 
   s.ev.on('connection.update', async u => {
-    if (u.connection === 'open') return onOpen();
+    if (u.qr) { try { S.qr = await require('qrcode').toDataURL(u.qr); } catch {} }
+    if (u.connection === 'open') { S.qr = null; return onOpen(); }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       console.log('connection closed, code', code);
-      S.status = 'reconnecting';
+      S.code = null; S.qr = null;
+      let wait = 3000;
       if (code === B.DisconnectReason.loggedOut) {
         try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
       }
-      setTimeout(() => connect().catch(e => console.log('reconnect err', e.message)), 3000);
+      if (!s.authState.creds.registered && S.limited) {
+        wait = 15 * 60 * 1000;
+        console.log('rate limit: 15 minute wait');
+      } else S.status = 'reconnecting';
+      setTimeout(() => connect().catch(e => console.log('reconnect err', e.message)), wait);
     }
   });
 
